@@ -297,8 +297,9 @@ The report format is documented in [docs/api-contract.md](docs/api-contract.md).
    and verifies it, and explains each verdict.
 3. **Experiments.** It tests changes (for example a different burn rate)
    with simulations and compares the results.
-4. **Report.** It renders a PDF, reads it back to check every number,
-   and only then publishes the download link.
+4. **Report.** It writes a short PDF in a fixed format (see
+   [The report](#the-report)), reads it back to check every number, and
+   only then publishes the download link.
 
 ### Tools
 
@@ -310,11 +311,13 @@ simulating"), is declared in [`policy/tool_policy.yaml`](policy/tool_policy.yaml
 |---|---|
 | `elicit.next_questions.v1`, `elicit.record_answer.v1` | Pick the next questions; record and check answers |
 | `spec.validate.v1` | Check the spec against the schema |
+| `spec.save.v1` | Save a complete design to the session; restores any recorded answers the design left out |
 | `verify.run.v1`, `verify.minimal.v1` | Run the six failure-mode checks |
 | `sim.monte_carlo.v1`, `sim.trajectory.v1`, `sim.experiment.v1` | Simulations and what-if experiments (background jobs) |
 | `jobs.status.v1`, `jobs.cancel.v1` | Follow or stop a background job |
 | `graph.flow.v1` | The token flow graph |
 | `lit.search.v1` | Search the research library |
+| `lit.read.v1` | Read more of a source: its outline, a whole section or article, or the passages around a hit |
 | `report.render_pdf.v1`, `report.publish.v1` | Write, review and publish the PDF report |
 | `export.cadcad.v1` | Export a cadCAD configuration |
 
@@ -322,6 +325,12 @@ Every call goes through one pipeline (`te_platform/registry/pipeline.py`):
 input validation, authentication, policy and preconditions, quotas,
 timeout, audit log, and suggestions for the next step. Errors come back as
 structured values the model can act on, never as stack traces.
+
+Tools unlock with the session's state: for example, `verify.run.v1` is
+offered only once the session holds a complete design. A turn's note to the
+model says what the session still lacks, including answers the designer
+gave that the saved design does not contain, so the model fixes the design
+instead of concluding that a tool is missing.
 
 ### How the pages and messages are built
 
@@ -341,14 +350,54 @@ structured values the model can act on, never as stack traces.
 - The PDF report is a Jinja2 HTML template rendered by
   [WeasyPrint](https://weasyprint.org/) (`te_platform/reports/`).
 
+### The report
+
+Every report has the same structure, so it stays short enough for the
+model to write and check in one pass, and for a reader to compare two
+designs:
+
+| Part | Content | Word limit |
+|---|---|---|
+| Summary | The verdict, and the six questions at a glance: worst case, typical case, simulation | 130 |
+| 1. Your design | The designer's own words, an overview, the flow diagram and the rules in plain words | 130 |
+| 2. Results, question by question | One short block per failure mode, and the simulation chart | 70 per question |
+| 3. What was tested | One table of every variant tried against the six questions, and one chart | 45 per chart note |
+| 4. What to change | Recommendations in order of importance | 220 |
+| 5. Limits and legal orientation | What was not checked; the legal texts that may apply | 110 and 170 |
+| Annex | The values used, the formal conditions, terms, references and provenance | fixed format |
+
+- `report.render_pdf.v1` refuses text over these limits and lists every
+  problem at once; `report.publish.v1` refuses a PDF over **12 pages**. A
+  test renders the longest report the limits allow and checks that it fits
+  12 pages with nothing outside the margins
+  (`tests/platform_tests/test_platform_report_standard.py`).
+- Charts with no data are left out; rules, events and values are written in
+  plain words, never as raw identifiers or JSON.
+- The values table shows the values that were verified, and says when the
+  designer's first answer was different or not part of the checked design.
+- Citations name the source and page or article and link to the original
+  (`te_platform/reports/templates/report.html`, `report.css`,
+  `te_platform/reports/design.py`, `method.py`, `plain.py`).
+
 ### Guard rails
 
 - Numbers in the report must come from tool results, the designer's
   answers, or cited sources; the report tool refuses any other number.
-- Only passages returned by the literature search may be cited.
+- Only passages returned by the literature search or read with
+  `lit.read.v1` may be cited, and each citation links to its passage.
 - The agent loop stops repeated failing calls, reminds the model when it
   promises an action without taking it, and caps tool calls, time and
   tokens per turn and per session (`TE_AGENT_*` settings).
+- Long conversations are thinned deterministically only once the prompt
+  passes `TE_AGENT_CONTEXT_TOKENS` (100,000 by default; the model behind
+  the Utopia endpoint silently drops the start of prompts over 131,072
+  tokens). Only tool output that later calls have superseded is shortened,
+  oldest kinds first; nothing is summarised by a model, the designer's
+  words and the latest result of each tool are kept whole, and the
+  session's current state is restated every turn
+  (`te_platform/agent/context.py`).
+- If a turn is cut short (a restart, a lost connection), the chat says so
+  and the designer can write "continue".
 
 ---
 
@@ -363,9 +412,23 @@ passages first, then let the model write from them.
 
 ### The collection
 
-83 works split into 9,897 passages, chosen by hand, preferring highly cited
-peer-reviewed papers (or their preprints) and official legal texts. Only a
-curator can add sources. Topics:
+83 works split into 10,368 passages, chosen by hand, preferring highly
+cited peer-reviewed papers (or their preprints) and official legal texts.
+Only a curator can add sources. Each work is placed in one of four groups
+([`te_platform/literature/catalog.yaml`](te_platform/literature/catalog.yaml)),
+which the search uses to rank and the agent uses to judge how far the
+evidence transfers to a token economy:
+
+| Group | Works | How the agent reads it |
+|---|---|---|
+| 1. Blockchain-based systems | 34 | Closest: checks it is the same kind of system and scale |
+| 2. Related, not blockchain-based (local currencies, mutual credit, time banks) | 19 | Says what changes on-chain (cost, transparency, who can join) before transferring it |
+| 3. Foundational theory | 11 | States the theory's assumptions, which hold here, and marks its adaptation as its own reasoning |
+| 0. Law and methods | 19 | Applies by subject, not by closeness; checks jurisdiction and scope |
+
+Works in groups 1 and 2 also record which kinds of system they describe
+(community token, DeFi, DAO, stablecoin, protocol, platform token, local
+currency, mutual credit, time bank). Topics:
 
 | Topic | Examples |
 |---|---|
@@ -384,10 +447,22 @@ full text, only the abstract is kept.
 
 ### How a passage is indexed
 
-1. **Text extraction** with [pypdf](https://pypdf.readthedocs.io/); scanned
-   PDFs without text are refused.
-2. **Splitting** into passages of at most 1,200 characters (about 200
-   words) at paragraph boundaries, with page and section recorded.
+1. **Text extraction** with [pypdf](https://pypdf.readthedocs.io/) for
+   papers, reading font sizes to find headings, and with
+   [pdfplumber](https://github.com/jsvine/pdfplumber) for legal texts,
+   whose layout it keeps better (falling back to pypdf when pdfplumber
+   recovers less than 70% of the text). Running headers, page numbers and
+   reference lists are removed; scanned PDFs without text are refused.
+2. **Splitting by structure.** Papers are split by section, and laws by
+   article, paragraph and recital, into passages of at most 1,200
+   characters (about 200 words), never across a section boundary. Each
+   passage records its page, its section path (for example
+   "4 Results › 4.2 Burn") and, where there is one, a precise locator such
+   as "Article 19(1)", "Recital 12" or "Theorem 3", so a citation can point
+   to it. Passages with formulas, theorems or formal definitions are marked
+   *formal* (461 passages), so the agent can search for them when it needs
+   to model something. When a work is split again, its labels are carried
+   over to the new passages by text overlap (98.7% kept).
 3. **Language detection** (English, Italian, French) from common words.
 4. **A title header** on every passage ("Fehr and Gächter (2000), …"), so a
    passage that says "this model" still says which model.
@@ -413,7 +488,8 @@ flowchart TD
     K --> F[Reciprocal rank fusion<br/>at most 2 passages per work]
     S --> F
     F --> X[Rerank the top 20<br/>cross-encoder]
-    X --> O[Passages with source,<br/>page, section, context]
+    X --> PR[Source priority<br/>closer and recent sources<br/>first among similar ones]
+    PR --> O[Passages with citation, link,<br/>evidence type, source group]
 ```
 
 - **Keyword search** uses PostgreSQL
@@ -429,9 +505,23 @@ flowchart TD
   ([Nogueira and Cho, 2019](https://arxiv.org/abs/1901.04085);
   model [ms-marco-MiniLM-L-12-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-12-v2))
   reads the question with each of the top 20 passages and re-orders them.
-- **Filters** by failure mode, parameter and kind narrow the search;
-  passages not yet labelled are never hidden by a filter, and a filtered
-  search that finds nothing falls back to an unfiltered one.
+- **Source priority** reorders passages of similar relevance: a source
+  about the same kind of system as the design comes first, then other
+  blockchain systems, then related non-blockchain systems, then
+  foundational theory, with a small bonus for recent work (from 2018).
+  A passage scores *priority / (5 + rank)*, so a clearly better passage
+  from a farther group still comes first. Law and methods are never moved
+  (`source_priority` in `search.py`).
+- **Filters** by failure mode, parameter, kind, kind of system and
+  *formal* narrow the search; passages not yet labelled are never hidden
+  by a filter, and a filtered search that finds nothing falls back to an
+  unfiltered one.
+- **What comes back.** Each passage carries a citation ("Collom 2012,
+  p. 4", "MiCA, Article 19(1)"), a link that opens it in the source viewer,
+  a link to the original (the curated URL or the DOI), its evidence type
+  (theory, empirical, use case, methodological, legal, formal, ...) and its
+  source group with a note on how to read it
+  (`te_platform/literature/reading.py`).
 
 Both models run locally through [FastEmbed](https://github.com/qdrant/fastembed)
 and are built into the server image, so nothing leaves the machine at
@@ -447,6 +537,23 @@ when designing experiments or writing the report (methods and citations,
 with page numbers). When a verification fails, the tool result itself
 suggests a search for remedies to the failing failure modes.
 
+It is told to read critically
+([`te_platform/agent/prompts/system.md`](te_platform/agent/prompts/system.md)):
+
+- **Relevance first.** Drop passages that only share words with the
+  question, and say so when the library has nothing that fits, instead of
+  stretching a weak source.
+- **Name the evidence.** Say whether a source is theory, a measurement, a
+  use case, a method or a legal rule, and how far it is from the design.
+- **Read more than an excerpt.** Before relying on a passage it can read
+  the whole section or article, or the passages around it, with
+  `lit.read.v1`. Before modelling something it searches the formal
+  passages and reads the section that defines the symbols.
+- **Link every citation.** In the chat each citation is a link that opens
+  the passage in a source viewer (`/literature/passage/<id>`), which shows
+  it within its section, with a link to the original.
+  Each answer ends with a list of the sources consulted.
+
 ### Results
 
 Measured on 71 test questions with known sources
@@ -456,14 +563,27 @@ Measured on 71 test questions with known sources
 
 | | Earlier keyword search | Current search |
 |---|---|---|
-| Right source in the top 5 | 39% | 86% (94% of the questions the library can answer) |
+| Right source in the top 5 | 39% | 83% (91% of the 65 questions the library can answer) |
+| Right source in the top 3 | | 82% |
 | Right source first | 37% | 63% |
 | Correct, cited answers from the agent | 29% | 57–79% across runs, no invented citations |
-| Time per search | about 25 ms | about 4 s (about 40 ms without the reranker) |
+| Time per search | about 25 ms | about 4–5 s (about 40 ms without the reranker) |
 
-The test sets are small and were written by the team, so each figure can
-move by a few points. Most remaining misses are topics the library does not
-cover yet.
+Splitting by structure and ranking by source group left these figures
+about level: without the source priority the right source is in the top 5
+for 85% of the questions. The priority deliberately prefers closer sources,
+which on this test costs one question. The test sets are small and were
+written by the team, so each figure can move by a few points. Most
+remaining misses are topics the library does not cover yet.
+
+A third test,
+[`evals/scenarios/critical_reading.yaml`](evals/scenarios/critical_reading.yaml)
+([`evals/critical_reading.py`](evals/critical_reading.py)), asks the
+running agent 7 questions and checks that it links its citations, reads
+whole sections when needed, targets the right kind of system and says what
+kind of evidence it found. The agent passes 6 of 7 (3 of 7 before these
+instructions); it still sometimes applies a paper about another kind of
+system without saying so.
 
 ### Adding a source
 
@@ -475,12 +595,22 @@ docker compose run --rm --no-deps -v "$PWD/papers:/papers:ro" agent \
 
 `lit add` stores and splits the paper, labels it with the configured model,
 computes its embeddings and prints a summary. The search server picks it up
-within 30 seconds. `--no-label` skips the model call; label later with
-`te-platform lit enrich`, and refresh embeddings with `te-platform lit embed`.
+within 30 seconds. Its group and kinds of system come from
+`te_platform/literature/catalog.yaml`, or from `--tier 0|1|2|3`,
+`--systems community_token,dao` and `--url` (where to find the original
+when the DOI does not lead there). `--no-label` skips the model call; label
+later with `te-platform lit enrich`, and refresh embeddings with
+`te-platform lit embed`.
+
+After changing the splitting rules, `te-platform lit rechunk FOLDER` splits
+the stored works again from their PDFs and keeps the labels; after editing
+the catalog, `te-platform lit catalog` applies it to the stored works.
 
 The code is in [`te_platform/literature/`](te_platform/literature/)
-(`ingest.py`, `chunking.py`, `enrich.py`, `embed.py`, `rerank.py`,
-`search.py`) and [`te_platform/tools/lit_search.py`](te_platform/tools/lit_search.py).
+(`extract.py`, `chunking.py`, `rechunk.py`, `catalog.py`, `ingest.py`,
+`enrich.py`, `embed.py`, `rerank.py`, `search.py`, `reading.py`) and the
+tools [`te_platform/tools/lit_search.py`](te_platform/tools/lit_search.py)
+and [`lit_read.py`](te_platform/tools/lit_read.py).
 
 ---
 
@@ -508,7 +638,7 @@ Each service receives only the secrets it needs (`compose.yml`, *secrets*).
 | `te-platform keys create --owner NAME [--kind service]` / `keys revoke` | API keys for the tool server |
 | `te-platform users create --email ADDRESS` | A chat user and their access code |
 | `te-platform db check` | Test the database connection |
-| `te-platform lit add / ingest / enrich / embed` | Manage the research library |
+| `te-platform lit add / ingest / enrich / embed / rechunk / catalog` | Manage the research library |
 | `te-mcp --http` | The MCP tool server |
 | `te-worker` | The background job worker |
 
