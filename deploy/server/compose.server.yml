@@ -1,0 +1,138 @@
+## =============================================================================
+## deploy/server/compose.server.yml — the stack on the shared server, 24/7
+## =============================================================================
+## USE (from the project directory on the server, never with the laptop's
+## compose.override.yml, which publishes debug ports):
+##   docker compose -p te-verifier -f compose.yml -f deploy/server/compose.server.yml up -d
+##
+## WHAT IT ADDS to compose.yml (measured 2026-11-27; peaks under load:
+## mcp 1558 MiB incl. ~450 MiB reclaimable cache, worker 486, postgres 175,
+## agent 189, web 177, caddy 55, redis 18):
+##   - pinned images (built from commit f34d185; databases under te-* names so
+##     loading them never re-tags another project's postgres:16 / redis:7);
+##   - memory ceiling ~3.1 GB in total; memswap_limit = memory limit (no swap);
+##     oom_score_adj 500 (ours are killed before the other sites' services);
+##     cpu_shares 512 (the other sites win CPU contention); log rotation;
+##   - restart unless-stopped (comes back after a server reboot; Docker's
+##     increasing restart delay keeps a crash loop from flooding the host);
+##   - NO published ports. The only way in is the cloudflared quick tunnel
+##     (outbound connection only), protected by Cloudflare's email one-time
+##     PIN (--allowed-mail) and then by the app's own access code;
+##   - production mode for the app (TE_ENVIRONMENT=production in .env).
+## The allowed emails come from CF_ALLOWED_MAIL in the server's .env (never in
+## this file). The agent's allowed origin comes from tunnel.env, rewritten by
+## deploy/server/tunnel-sync.sh whenever the quick-tunnel address changes.
+## =============================================================================
+
+x-server: &server
+  restart: unless-stopped
+  oom_score_adj: 500
+  cpu_shares: 512
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  web:
+    <<: *server
+    image: te-platform:f34d185
+    memswap_limit: 256m
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256m, pids: 256}
+
+  mcp:
+    <<: *server
+    image: te-platform:f34d185
+    memswap_limit: 1400m
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 1400m, pids: 256}
+
+  agent:
+    <<: *server
+    image: te-platform:f34d185
+    # tunnel.env holds TE_PUBLIC_ORIGIN (the current tunnel address); it is
+    # read after .env, so it wins.
+    env_file: [.env, tunnel.env]
+    memswap_limit: 320m
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 320m, pids: 256}
+
+  worker:
+    <<: *server
+    image: te-platform:f34d185
+    memswap_limit: 640m
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 640m, pids: 256}
+
+  migrate:
+    image: te-platform:f34d185
+    restart: "no"
+    oom_score_adj: 500
+    cpu_shares: 512
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    memswap_limit: 256m
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256m, pids: 256}
+
+  postgres:
+    <<: *server
+    image: te-postgres:16
+    # Explicit memory settings so a large sort cannot outgrow the 256 MB limit.
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "work_mem=4MB",
+              "-c", "maintenance_work_mem=32MB", "-c", "max_connections=50"]
+    memswap_limit: 256m
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256m, pids: 256}
+
+  redis:
+    <<: *server
+    image: te-redis:7
+    memswap_limit: 48m
+    deploy:
+      resources:
+        limits: {cpus: "0.25", memory: 48m, pids: 256}
+
+  caddy:
+    <<: *server
+    image: te-caddy:f34d185
+    environment:
+      # Plain HTTP inside our own network; HTTPS is Cloudflare's job.
+      CADDY_SITE_ADDRESS: "http://localhost"
+    volumes:
+      # Same as the laptop's Caddyfile, but /mcp is closed to the outside
+      # (the agent reaches the tool server directly at http://mcp:8000).
+      - ./deploy/server/Caddyfile:/etc/caddy/Caddyfile:ro
+    memswap_limit: 64m
+    deploy:
+      resources:
+        limits: {cpus: "0.25", memory: 64m, pids: 256}
+
+  cloudflared:
+    <<: *server
+    image: cloudflare/cloudflared@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344  # 2026.11.0
+    command: ["tunnel", "--no-autoupdate", "--url", "http://caddy:80",
+              "--http-host-header", "localhost",
+              "--allowed-mail", "${CF_ALLOWED_MAIL:?set CF_ALLOWED_MAIL in .env (comma-separated)}"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    memswap_limit: 96m
+    deploy:
+      resources:
+        limits: {cpus: "0.25", memory: 96m, pids: 64}
+    networks:
+      edge:
+        ipv4_address: 172.30.0.11
+    depends_on:
+      caddy: {condition: service_started}
