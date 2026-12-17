@@ -1,17 +1,20 @@
 """deploy/server/e2e_check.py — one real login + chat turn through our own Caddy.
 
 Runs INSIDE a throw-away te-platform container attached to the project's edge
-network, so it needs no published port and never passes the Cloudflare PIN:
+network, so it needs no published port and does not go through the front proxy:
 
   docker run --rm --network te-verifier_edge -e ORIGIN="$(sed 's#/chat$##' CURRENT_URL)" \
-    -v "$PWD/../te-restore/e2e_code:/code:ro" -v "$PWD/deploy/server/e2e_check.py:/e2e.py:ro" \
+    -v "$PWD/../te-restore/e2e_code:/code:ro" -v "$PWD/../te-restore/site_login:/site_login:ro" \
+    -v "$PWD/deploy/server/e2e_check.py:/e2e.py:ro" \
     te-platform:f34d185 /app/.venv/bin/python /e2e.py
 
 /code holds the access code of a TEMPORARY test account (created just before,
-disabled right after). The code is read from that file and never printed.
-Expected output: login page 200, /mcp 404, api docs 404, foreign origin 403,
-login 200, and a stream with tool_started, tool_finished, sources_found,
-text_delta... and done.
+disabled right after); /site_login holds the site password as "user:password"
+(the account in secrets/caddy_site_auth). Both are read from their files and
+never printed.
+Expected output: no site password 401, login page 200, /mcp 404, api docs 404,
+foreign origin 403, login 200, and a stream with tool_started, tool_finished,
+sources_found, text_delta... and done.
 """
 
 import os
@@ -23,11 +26,20 @@ import httpx
 origin = os.environ["ORIGIN"]
 with open("/code") as f:
     code = f.read().strip()
+with open("/site_login") as f:
+    site_user, site_password = f.read().strip().split(":", 1)
 headers = {"Host": "localhost", "Origin": origin, "Content-Type": "application/json"}
-client = httpx.Client(base_url="http://caddy:80", headers=headers, timeout=600)
+print(
+    "no site password:",
+    httpx.get("http://caddy:80/login", headers=headers, timeout=30).status_code,
+)
+client = httpx.Client(
+    base_url="http://caddy:80", headers=headers, timeout=600,
+    auth=httpx.BasicAuth(site_user, site_password),
+)
 
 print(
-    "login page:", client.get("/chat").status_code,
+    "login page:", client.get("/login").status_code,
     "| /mcp:", client.post("/mcp").status_code,
     "| api docs:", client.get("/agent/docs").status_code,
 )

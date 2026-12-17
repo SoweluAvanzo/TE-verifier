@@ -1,8 +1,10 @@
 ## =============================================================================
 ## deploy/server/Caddyfile — SERVER COPY of deploy/caddy/Caddyfile.
-## Identical except that /mcp is closed (respond 404). Keep the two in sync.
-## On the server Caddy speaks plain HTTP inside the project network; the
-## cloudflared tunnel provides HTTPS (CADDY_SITE_ADDRESS=http://localhost).
+## Identical except for four server-only additions: /mcp is closed (respond
+## 404), a header-free visit log, the site password, and the /chat -> /login
+## redirect. Keep the rest in sync with deploy/caddy/Caddyfile.
+## On the server Caddy speaks plain HTTP inside Docker's networks; the shared
+## front proxy provides HTTPS (CADDY_SITE_ADDRESS=http://localhost).
 ## =============================================================================
 ## deploy/caddy/Caddyfile — the edge: HTTPS, routing, security headers, limits
 ## =============================================================================
@@ -146,6 +148,25 @@
 ## -----------------------------------------------------------------------------
 {$CADDY_SITE_ADDRESS:localhost} {
 
+    # ---- Visit log (added 2026-11-30) ----
+    # One line per request in `docker logs te-verifier-caddy-1`: time, method,
+    # address, status. It exists so a refused site password (status 401 with no
+    # user) can be told apart from "never reached this server". ALL request and
+    # response headers are dropped, so no password, cookie, access code or
+    # visitor address is ever written. Size is capped by the container log
+    # rotation (3 x 10 MB).
+    log {
+        output stdout
+        format filter {
+            wrap json
+            fields {
+                request>headers delete
+                request>tls delete
+                resp_headers delete
+            }
+        }
+    }
+
     # ---- Request body limit ----
     # Specs are a few KB; reject anything above 1 MB before it reaches Python.
     # The apps keep their own limits too (defence in depth).
@@ -165,6 +186,38 @@
             window 1m
         }
     }
+
+    # ---- Password prompt (server deployment, added 2026-11-30) ----
+    # The stack is reached through the server's shared front proxy, no longer
+    # through the Cloudflare quick tunnel, so the e-mailed-PIN gate is gone.
+    # Everything below sits behind this prompt; the app's personal access code
+    # is still the second step. The rate limit above runs first (`order
+    # rate_limit before basic_auth`), which bounds how often a password can be
+    # tried.
+    # The account line ("<user> <bcrypt hash>") lives in the server-only file
+    # secrets/caddy_site_auth (mounted at /etc/caddy/site-auth.caddy by
+    # deploy/server/compose.server.yml), because this repository is public.
+    # Low bcrypt cost on purpose (e.g. $2b$06$...): the hash is checked on
+    # every request, and the password is long and random. Fails closed
+    # (tested): a missing file stops Caddy from starting, and an empty one
+    # lets nobody in (every request gets 401).
+    basic_auth {
+        import /etc/caddy/site-auth.caddy
+    }
+
+    # ---- A visit to /chat without an app login goes straight to /login ----
+    # Otherwise the chat page loads, asks the app "who am I?", and gets the app's
+    # own 401. Chrome reads ANY 401 on a request that carried the site password
+    # as "password rejected", forgets it, and shows the password prompt a second
+    # time on the login page. Redirecting here means that 401 never happens on a
+    # first visit. (The chat page does the same redirect itself, to the same
+    # address.) te_session is the app's login cookie (TE_WEB_SESSION_COOKIE).
+    @chat_without_login {
+        method GET
+        path /chat
+        not header_regexp Cookie (^|;\s*)te_session=
+    }
+    redir @chat_without_login /login?next=%2Fchat 302
 
     # ---- Security headers on every response ----
     header {
